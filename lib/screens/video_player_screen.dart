@@ -16,6 +16,7 @@ import '../models/plex_metadata.dart';
 import '../models/plex_media_info.dart';
 import '../providers/playback_state_provider.dart';
 import '../services/episode_navigation_service.dart';
+import '../services/external_display_service.dart';
 import '../services/media_controls_manager.dart';
 import '../services/playback_initialization_service.dart';
 import '../services/playback_progress_tracker.dart';
@@ -76,11 +77,16 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   StreamSubscription<dynamic>? _mediaControlSubscription;
   StreamSubscription<bool>? _bufferingSubscription;
   StreamSubscription<Tracks>? _trackLoadingSubscription;
+  StreamSubscription<ExternalDisplayEvent>? _externalDisplaySubscription;
   bool _isReplacingWithVideo =
       false; // Flag to skip orientation restoration during video-to-video navigation
 
   // App lifecycle state tracking
   bool _wasPlayingBeforeInactive = false;
+
+  // External display support
+  String? _currentVideoUrl;
+  bool _isExternalDisplayConnected = false;
 
   // Services
   MediaControlsManager? _mediaControlsManager;
@@ -143,6 +149,9 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     // Register app lifecycle observer
     WidgetsBinding.instance.addObserver(this);
 
+    // Setup external display listener (iOS only)
+    _setupExternalDisplayListener();
+
     // Initialize player asynchronously with buffer size from settings
     _initializePlayer();
   }
@@ -173,12 +182,20 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
       case AppLifecycleState.inactive:
         // App is inactive (Control Center, Notification Screen, etc.)
         // Pause video but keep media controls for quick resume (mobile only)
+        // UNLESS an external display is connected (iOS)
         if (PlatformDetector.isMobile(context)) {
           if (player != null && _isPlayerInitialized) {
-            _wasPlayingBeforeInactive = player!.state.playing;
-            if (_wasPlayingBeforeInactive) {
-              player!.pause();
-              appLogger.d('Video paused due to app becoming inactive (mobile)');
+            // On iOS with external display, don't pause - let video continue on external screen
+            if (_isExternalDisplayConnected && Platform.isIOS) {
+              appLogger.d('External display active - maintaining playback while inactive');
+              // Sync playback to external display
+              _syncPlaybackToExternalDisplay();
+            } else {
+              _wasPlayingBeforeInactive = player!.state.playing;
+              if (_wasPlayingBeforeInactive) {
+                player!.pause();
+                appLogger.d('Video paused due to app becoming inactive (mobile)');
+              }
             }
             // Keep media controls active on mobile for quick resume
             _updateMediaControlsPlaybackState();
@@ -186,12 +203,19 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
         }
         break;
       case AppLifecycleState.paused:
-        // Clear media controls when app truly goes to background
-        // (we don't support background playback)
-        OsMediaControls.clear();
-        appLogger.d(
-          'Media controls cleared due to app being paused/backgrounded',
-        );
+        // If external display is connected (iOS), don't clear media controls
+        // Allow background playback to continue on external screen
+        if (_isExternalDisplayConnected && Platform.isIOS) {
+          appLogger.d('External display active - maintaining media controls in background');
+          _syncPlaybackToExternalDisplay();
+        } else {
+          // Clear media controls when app truly goes to background
+          // (we don't support background playback without external display)
+          OsMediaControls.clear();
+          appLogger.d(
+            'Media controls cleared due to app being paused/backgrounded',
+          );
+        }
         break;
       case AppLifecycleState.resumed:
         // Restore media controls when app is resumed
@@ -590,6 +614,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
         setState(() {
           _availableVersions = result.availableVersions.cast();
           _currentMediaInfo = result.mediaInfo;
+          _currentVideoUrl = result.videoUrl;
         });
 
         // Initialize video filter manager with player and available versions
@@ -601,6 +626,11 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
           );
           // Update video filter once dimensions are available
           _videoFilterManager!.updateVideoFilter();
+        }
+
+        // If external display is connected, start playback on it
+        if (_isExternalDisplayConnected && Platform.isIOS) {
+          _syncPlaybackToExternalDisplay();
         }
       }
 
@@ -635,6 +665,89 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
+  // MARK: - External Display Support (iOS)
+
+  /// Setup listener for external display events (iOS only)
+  void _setupExternalDisplayListener() {
+    if (!Platform.isIOS) return;
+
+    // Check initial state
+    ExternalDisplayService.instance.isExternalScreenConnected().then((isConnected) {
+      if (mounted) {
+        setState(() {
+          _isExternalDisplayConnected = isConnected;
+        });
+        if (isConnected) {
+          appLogger.d('External display already connected at startup');
+          // Will sync after video URL is available in _startPlayback
+        }
+      }
+    });
+
+    // Listen for external display events
+    _externalDisplaySubscription = ExternalDisplayService.instance.events.listen((event) {
+      if (!mounted) return;
+
+      switch (event) {
+        case ExternalDisplayEvent.screenConnected:
+          appLogger.d('External display connected');
+          setState(() {
+            _isExternalDisplayConnected = true;
+          });
+          // Sync current playback to external display
+          _syncPlaybackToExternalDisplay();
+          break;
+
+        case ExternalDisplayEvent.screenDisconnected:
+          appLogger.d('External display disconnected');
+          setState(() {
+            _isExternalDisplayConnected = false;
+          });
+          // Stop playback on external display
+          ExternalDisplayService.instance.stopPlayback();
+          break;
+
+        case ExternalDisplayEvent.playbackStarted:
+          appLogger.d('Playback started on external display');
+          break;
+      }
+    });
+  }
+
+  /// Sync current playback state to external display
+  void _syncPlaybackToExternalDisplay() {
+    if (!Platform.isIOS || !_isExternalDisplayConnected || _currentVideoUrl == null) {
+      return;
+    }
+
+    appLogger.d('Syncing playback to external display');
+
+    // Start playback on external display
+    ExternalDisplayService.instance.playVideo(_currentVideoUrl!).then((success) {
+      if (!success) {
+        appLogger.w('Failed to start playback on external display');
+        return;
+      }
+
+      // Sync playback position
+      if (player != null) {
+        final currentPosition = player!.state.position.inSeconds.toDouble();
+        ExternalDisplayService.instance.seekTo(currentPosition);
+
+        // Sync playback rate
+        final playbackRate = player!.state.rate;
+        ExternalDisplayService.instance.setPlaybackRate(playbackRate);
+
+        // If main player is playing, ensure external display is playing too
+        if (player!.state.playing) {
+          ExternalDisplayService.instance.resumePlayback();
+        } else {
+          ExternalDisplayService.instance.pausePlayback();
+        }
+      }
+    });
+  }
+
   @override
   void dispose() {
     // Unregister app lifecycle observer
@@ -659,6 +772,12 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     _mediaControlSubscription?.cancel();
     _bufferingSubscription?.cancel();
     _trackLoadingSubscription?.cancel();
+    _externalDisplaySubscription?.cancel();
+
+    // Stop external display playback
+    if (Platform.isIOS && _isExternalDisplayConnected) {
+      ExternalDisplayService.instance.stopPlayback();
+    }
 
     // Clear media controls and dispose manager
     _mediaControlsManager?.clear();

@@ -93,10 +93,11 @@ class PlaybackInitializationService {
       // Start playback after seeking
       await player.play();
 
-      // Return result with available versions for UI updates
+      // Return result with available versions and video URL for UI updates
       return PlaybackInitializationResult(
         availableVersions: playbackData.availableVersions,
         mediaInfo: mediaInfo,
+        videoUrl: videoUrl,
       );
     } catch (e) {
       if (e is PlaybackException) {
@@ -201,10 +202,12 @@ class PlaybackInitializationService {
 class PlaybackInitializationResult {
   final List<dynamic> availableVersions;
   final PlexMediaInfo? mediaInfo;
+  final String videoUrl;
 
   PlaybackInitializationResult({
     required this.availableVersions,
     this.mediaInfo,
+    required this.videoUrl,
   });
 }
 
